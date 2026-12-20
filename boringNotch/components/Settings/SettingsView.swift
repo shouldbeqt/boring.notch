@@ -14,8 +14,13 @@ import Sparkle
 import SwiftUI
 import SwiftUIIntrospect
 
+final class SettingsNavigation: ObservableObject {
+    static let shared = SettingsNavigation()
+    @Published var selectedTab = "General"
+}
+
 struct SettingsView: View {
-    @State private var selectedTab = "General"
+    @ObservedObject private var navigation = SettingsNavigation.shared
     @State private var accentColorUpdateTrigger = UUID()
 
     let updaterController: SPUStandardUpdaterController?
@@ -26,7 +31,7 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(selection: $selectedTab) {
+            List(selection: $navigation.selectedTab) {
                 NavigationLink(value: "General") {
                     Label("General", systemImage: "gear")
                 }
@@ -70,7 +75,7 @@ struct SettingsView: View {
             .navigationSplitViewColumnWidth(200)
         } detail: {
             Group {
-                switch selectedTab {
+                switch navigation.selectedTab {
                 case "General":
                     GeneralSettings()
                 case "Appearance":
@@ -603,6 +608,8 @@ struct Media: View {
 
     var body: some View {
         Form {
+            SpotifyLibrarySettings()
+
             Section {
                 Picker("Music Source", selection: $mediaController) {
                     ForEach(availableMediaControllers) { controller in
@@ -1796,4 +1803,49 @@ func warningBadge(_ text: String, _ description: String) -> some View {
 
 #Preview {
     HUD()
+}
+
+private struct SpotifyLibrarySettings: View {
+    @ObservedObject private var library = SpotifyLibrary.shared
+    @State private var clientID = UserDefaults.standard.string(forKey: "spotifyPublicClientID") ?? ""
+
+    private var trimmedID: String {
+        clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        Section("Spotify Liked Songs") {
+            if library.connected {
+                LabeledContent("Connected for this session") {
+                    Button("Disconnect") { library.disconnect() }
+                }
+                Text("Click the circled plus beside the album artwork to save a song. A green checkmark means it’s already saved.")
+                    .foregroundStyle(.secondary)
+            } else {
+                Link("1. Open Spotify Developer Dashboard", destination: URL(string: "https://developer.spotify.com/dashboard")!)
+                Text("Open your Web API app or create one with Spotify Premium. In Basic Information, edit the app, add this exact redirect URI and save.")
+                    .fixedSize(horizontal: false, vertical: true)
+                LabeledContent("2. Redirect URI") {
+                    Text(SpotifyLibrary.redirect).textSelection(.enabled)
+                    Button("Copy") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(SpotifyLibrary.redirect, forType: .string)
+                    }
+                }
+                TextField("3. Client ID", text: $clientID, prompt: Text("From the same Spotify app"))
+                    .onChange(of: clientID) { _, _ in library.message = nil }
+                    .disabled(library.connecting)
+                Text("Use the public Client ID only. Never paste a client secret or API key. Connect Spotify opens the browser for approval.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(library.connecting ? "Connecting…" : "Connect Spotify") {
+                    library.connect(trimmedID)
+                }
+                .disabled(library.connecting || trimmedID.isEmpty)
+                if let message = library.message {
+                    Text(message).foregroundStyle(.red)
+                }
+            }
+        }
+    }
 }

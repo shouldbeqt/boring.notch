@@ -211,8 +211,14 @@ struct MusicControlsView: View {
     }
 
     private var slotToolbar: some View {
-        let slots = activeSlots
+        let spotify = musicManager.bundleIdentifier == "com.spotify.client"
+        let slots = spotify ? activeSlots.filter { $0 != .favorite } : activeSlots
         return HStack(spacing: 6) {
+            if spotify {
+                SpotifySaveButton(title: musicManager.songTitle, artist: musicManager.artistName)
+                    .id([musicManager.songTitle, musicManager.artistName])
+                    .frame(height: 40, alignment: .bottom)
+            }
             ForEach(Array(slots.enumerated()), id: \.offset) { index, slot in
                 slotView(for: slot)
                     .frame(alignment: .center)
@@ -573,6 +579,73 @@ struct CustomSlider: View {
                     }
             )
             .animation(.spring(response: 0.35, dampingFraction: 0.7), value: dragging)
+        }
+    }
+}
+
+private struct SpotifySaveButton: View {
+    let title: String
+    let artist: String
+    @ObservedObject private var library = SpotifyLibrary.shared
+    @State private var liked = false
+    @State private var busy = false
+    @State private var failed = false
+
+    private var label: String {
+        if !library.connected { return "Connect Spotify in Media settings" }
+        if failed { return "Could not access Liked Songs. Click to retry saving." }
+        return liked ? "Saved to Liked Songs" : "Save to Liked Songs"
+    }
+
+    var body: some View {
+        HoverButton(icon: failed ? "exclamationmark.circle" : (liked ? "checkmark.circle.fill" : "plus.circle"),
+                    iconColor: liked ? Color(red: 0.12, green: 0.84, blue: 0.38) : .white.opacity(0.8),
+                    scale: .medium) {
+            if library.connected {
+                Task { await update(save: true) }
+            } else {
+                SettingsNavigation.shared.selectedTab = "Media"
+                SettingsWindowController.shared.showWindow()
+            }
+        }
+        .disabled(busy || liked)
+        .opacity(busy ? 0.4 : 1)
+        .accessibilityLabel(Text(label))
+        .help(label)
+        .task(id: library.connected) {
+            liked = false
+            failed = false
+            if library.connected { await update(save: false) }
+        }
+    }
+
+    @MainActor
+    private func update(save: Bool) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            // Re-read on click so an old notch cannot save a newly skipped track.
+            let script = """
+            tell application "Spotify"
+                if not running then return missing value
+                set playingTrack to current track
+                return {id of playingTrack, name of playingTrack, artist of playingTrack}
+            end tell
+            """
+            guard let track = try await AppleScriptHelper.execute(script),
+                  let uri = track.atIndex(1)?.stringValue,
+                  uri.range(of: "^spotify:track:[A-Za-z0-9]{22}$", options: .regularExpression) != nil,
+                  track.atIndex(2)?.stringValue == title,
+                  track.atIndex(3)?.stringValue == artist else {
+                failed = true
+                return
+            }
+            try Task.checkCancellation()
+            liked = try await library.liked(uri, save: save)
+            failed = false
+        } catch {
+            if !Task.isCancelled { failed = true }
         }
     }
 }
