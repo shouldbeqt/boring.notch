@@ -154,7 +154,6 @@ struct AlbumArtView: View {
 }
 
 struct MusicControlsView: View {
-    @ObservedObject private var library = SpotifyLibrary.shared
     @ObservedObject var musicManager = MusicManager.shared
         @EnvironmentObject var vm: BoringViewModel
         @ObservedObject var webcamManager = WebcamManager.shared
@@ -256,8 +255,14 @@ struct MusicControlsView: View {
     }
 
     private var slotToolbar: some View {
-        let slots = activeSlots
+        let spotify = musicManager.bundleIdentifier == "com.spotify.client"
+        let slots = spotify ? activeSlots.filter { $0 != .favorite } : activeSlots
         return HStack(spacing: 6) {
+            if spotify {
+                SpotifySaveButton(title: musicManager.songTitle, artist: musicManager.artistName)
+                    .id([musicManager.songTitle, musicManager.artistName])
+                    .frame(height: 40, alignment: .bottom)
+            }
             ForEach(Array(slots.enumerated()), id: \.offset) { index, slot in
                 slotView(for: slot)
                     .frame(alignment: .center)
@@ -272,11 +277,7 @@ struct MusicControlsView: View {
             MusicControlButton.maxSlotCount
         )
         let padded = slotConfig.padded(to: sanitizedLimit, filler: .none)
-        var result = Array(padded.prefix(sanitizedLimit))
-        if library.connected, musicManager.bundleIdentifier == "com.spotify.client",
-           result == MusicControlButton.defaultLayout {
-            result[result.count - 1] = .favorite
-        }
+        let result = Array(padded.prefix(sanitizedLimit))
         // If calendar and camera are both visible alongside music, hide the edge slots
         let shouldHideEdges = Defaults[.showCalendar] && Defaults[.showMirror] && webcamManager.cameraAvailable && vm.isCameraExpanded
         if shouldHideEdges && result.count >= 5 {
@@ -312,12 +313,7 @@ struct MusicControlsView: View {
         case .volume:
             VolumeControlView()
         case .favorite:
-            if musicManager.bundleIdentifier == "com.spotify.client" {
-                SpotifyHeart(title: musicManager.songTitle, artist: musicManager.artistName)
-                    .id([musicManager.songTitle, musicManager.artistName])
-            } else {
-                FavoriteControlButton()
-            }
+            FavoriteControlButton()
         case .goBackward:
             HoverButton(icon: "gobackward.15", scale: .medium) {
                 MusicManager.shared.skip(seconds: -15)
@@ -626,7 +622,7 @@ struct CustomSlider: View {
     }
 }
 
-private struct SpotifyHeart: View {
+private struct SpotifySaveButton: View {
     let title: String
     let artist: String
     @ObservedObject private var library = SpotifyLibrary.shared
@@ -641,12 +637,18 @@ private struct SpotifyHeart: View {
     }
 
     var body: some View {
-        HoverButton(icon: failed ? "exclamationmark.circle" : (liked ? "heart.fill" : "heart"),
-                    iconColor: liked ? .red : .white, scale: .medium) {
-            Task { await update(save: true) }
+        HoverButton(icon: failed ? "exclamationmark.circle" : (liked ? "checkmark.circle.fill" : "plus.circle"),
+                    iconColor: liked ? Color(red: 0.12, green: 0.84, blue: 0.38) : .white.opacity(0.8),
+                    scale: .medium) {
+            if library.connected {
+                Task { await update(save: true) }
+            } else {
+                SettingsNavigation.shared.selectedTab = "Media"
+                SettingsWindowController.shared.showWindow()
+            }
         }
-        .disabled(!library.connected || busy || liked)
-        .opacity(busy || !library.connected ? 0.4 : 1)
+        .disabled(busy || liked)
+        .opacity(busy ? 0.4 : 1)
         .accessibilityLabel(Text(label))
         .help(label)
         .task(id: library.connected) {

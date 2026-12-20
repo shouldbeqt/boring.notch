@@ -30,6 +30,10 @@ final class SpotifyLibrary: NSObject, ObservableObject, ASWebAuthenticationPrese
 
     func connect(_ id: String) {
         guard !connecting else { return }
+        guard id.range(of: "^[a-zA-Z0-9]{32}$", options: .regularExpression) != nil else {
+            message = "Expected the 32-character Client ID from your Spotify Developer Dashboard."
+            return
+        }
         clientID = id
         message = nil
         let state = UUID().uuidString
@@ -41,9 +45,9 @@ final class SpotifyLibrary: NSObject, ObservableObject, ASWebAuthenticationPrese
             "scope": "user-library-read user-library-modify", "state": state,
             "code_challenge_method": "S256", "code_challenge": challenge
         ].map { URLQueryItem(name: $0.key, value: $0.value) }
-        anchor = NSApp.keyWindow ?? NSApp.mainWindow
+        anchor = SettingsWindowController.shared.window ?? NSApp.keyWindow
         let session = ASWebAuthenticationSession(url: url.url!, callbackURLScheme: "boringnotch-spotify") {
-            [weak self] callback, _ in
+            [weak self] callback, error in
             Task { @MainActor in
                 guard let self else { return }
                 defer {
@@ -51,16 +55,28 @@ final class SpotifyLibrary: NSObject, ObservableObject, ASWebAuthenticationPrese
                     self.anchor = nil
                     self.connecting = false
                 }
+                if let error {
+                    self.message = (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin
+                        ? "Sign-in closed before Spotify returned. If the browser showed INVALID_CLIENT, check the Client ID and saved redirect URI."
+                        : "Could not start Spotify sign-in: " + error.localizedDescription
+                    return
+                }
                 guard let callback, callback.host == "callback",
                       let items = URLComponents(url: callback, resolvingAgainstBaseURL: false)?.queryItems,
-                      items.first(where: { $0.name == "state" })?.value == state,
-                      let code = items.first(where: { $0.name == "code" })?.value else {
-                    self.message = "Spotify sign-in was canceled or denied."
+                      items.first(where: { $0.name == "state" })?.value == state else {
+                    self.message = "Spotify returned an unexpected callback. Please reconnect."
+                    return
+                }
+                guard let code = items.first(where: { $0.name == "code" })?.value else {
+                    self.message = items.contains(where: { $0.name == "error" && $0.value == "access_denied" })
+                        ? "Spotify access was denied. Connect again and approve library access."
+                        : "Spotify did not return a sign-in code. Check your app settings."
                     return
                 }
                 do {
                     try await self.exchange(["grant_type": "authorization_code", "code": code,
                                              "code_verifier": verifier, "redirect_uri": Self.redirect])
+                    UserDefaults.standard.set(id, forKey: "spotifyPublicClientID")
                     self.connected = true
                 } catch {
                     self.message = "Sign-in failed. Check your Spotify client ID and redirect URI."
