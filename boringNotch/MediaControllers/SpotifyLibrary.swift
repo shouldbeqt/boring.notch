@@ -1,0 +1,144 @@
+import AuthenticationServices
+import CryptoKit
+import SwiftUI
+
+/// A public Spotify client. Credentials stay in memory for this launch only.
+@MainActor
+final class SpotifyLibrary: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
+    static let shared = SpotifyLibrary()
+    static let redirect = "boringnotch-spotify://callback"
+    @Published private(set) var connected = false
+    @Published private(set) var connecting = false
+    @Published var message: String?
+
+    private var browser: ASWebAuthenticationSession?
+    private var clientID = ""
+    private var access = ""
+    private var refresh: String?
+    private var expires = Date.distantPast
+    private var generation = UUID()
+    private var anchor: NSWindow?
+
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        anchor ?? ASPresentationAnchor()
+    }
+
+    private static func base64URL(_ data: Data) -> String {
+        data.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+
+    func connect(_ id: String) {
+        guard !connecting else { return }
+        clientID = id
+        message = nil
+        let state = UUID().uuidString
+        let verifier = Self.base64URL(Data((0..<32).map { _ in UInt8.random(in: 0...255) }))
+        let challenge = Self.base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
+        var url = URLComponents(string: "https://accounts.spotify.com/authorize")!
+        url.queryItems = [
+            "client_id": id, "redirect_uri": Self.redirect, "response_type": "code",
+            "scope": "user-library-read user-library-modify", "state": state,
+            "code_challenge_method": "S256", "code_challenge": challenge
+        ].map { URLQueryItem(name: $0.key, value: $0.value) }
+        anchor = NSApp.keyWindow ?? NSApp.mainWindow
+        let session = ASWebAuthenticationSession(url: url.url!, callbackURLScheme: "boringnotch-spotify") {
+            [weak self] callback, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                defer {
+                    self.browser = nil
+                    self.anchor = nil
+                    self.connecting = false
+                }
+                guard let callback, callback.host == "callback",
+                      let items = URLComponents(url: callback, resolvingAgainstBaseURL: false)?.queryItems,
+                      items.first(where: { $0.name == "state" })?.value == state,
+                      let code = items.first(where: { $0.name == "code" })?.value else {
+                    self.message = "Spotify sign-in was canceled or denied."
+                    return
+                }
+                do {
+                    try await self.exchange(["grant_type": "authorization_code", "code": code,
+                                             "code_verifier": verifier, "redirect_uri": Self.redirect])
+                    self.connected = true
+                } catch {
+                    self.message = "Sign-in failed. Check your Spotify client ID and redirect URI."
+                }
+            }
+        }
+        session.presentationContextProvider = self
+        browser = session
+        connecting = true
+        if !session.start() {
+            connecting = false
+            browser = nil
+            anchor = nil
+            message = "Could not open Spotify sign-in."
+        }
+    }
+
+    func disconnect() {
+        generation = UUID()
+        connected = false
+        access = ""
+        refresh = nil
+        expires = .distantPast
+        message = nil
+    }
+
+    private struct Token: Decodable {
+        let access_token: String
+        let refresh_token: String?
+        let expires_in: Int
+    }
+
+    private func exchange(_ fields: [String: String]) async throws {
+        let current = generation
+        var form = URLComponents()
+        form.queryItems = (fields.merging(["client_id": clientID]) { _, new in new }).map { URLQueryItem(name: $0.key, value: $0.value) }
+        var request = URLRequest(url: URL(string: "https://accounts.spotify.com/api/token")!)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = form.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B").data(using: .utf8)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard current == generation else { throw CancellationError() }
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            disconnect()
+            throw URLError(.userAuthenticationRequired)
+        }
+        let token = try JSONDecoder().decode(Token.self, from: data)
+        access = token.access_token
+        refresh = token.refresh_token ?? refresh
+        expires = Date().addingTimeInterval(TimeInterval(token.expires_in) - 60)
+    }
+
+    func liked(_ uri: String, save: Bool = false) async throws -> Bool {
+        guard connected else { throw URLError(.userAuthenticationRequired) }
+        let current = generation
+        if expires <= Date() {
+            guard let refresh else {
+                disconnect()
+                throw URLError(.userAuthenticationRequired)
+            }
+            try await exchange(["grant_type": "refresh_token", "refresh_token": refresh])
+        }
+        try Task.checkCancellation()
+        var url = URLComponents(string: "https://api.spotify.com/v1/me/library")!
+        if !save { url.path += "/contains" }
+        url.queryItems = [URLQueryItem(name: "uris", value: uri)]
+        var request = URLRequest(url: url.url!, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.httpMethod = save ? "PUT" : "GET"
+        request.setValue("Bearer " + access, forHTTPHeaderField: "Authorization")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard current == generation else { throw CancellationError() }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 401 { disconnect() }
+        guard (200..<300).contains(status) else { throw URLError(.badServerResponse) }
+        if save { return true }
+        guard let liked = try JSONDecoder().decode([Bool].self, from: data).first else {
+            throw URLError(.cannotParseResponse)
+        }
+        return liked
+    }
+}

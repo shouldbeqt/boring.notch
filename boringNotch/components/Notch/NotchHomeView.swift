@@ -154,6 +154,7 @@ struct AlbumArtView: View {
 }
 
 struct MusicControlsView: View {
+    @ObservedObject private var library = SpotifyLibrary.shared
     @ObservedObject var musicManager = MusicManager.shared
         @EnvironmentObject var vm: BoringViewModel
         @ObservedObject var webcamManager = WebcamManager.shared
@@ -271,7 +272,11 @@ struct MusicControlsView: View {
             MusicControlButton.maxSlotCount
         )
         let padded = slotConfig.padded(to: sanitizedLimit, filler: .none)
-        let result = Array(padded.prefix(sanitizedLimit))
+        var result = Array(padded.prefix(sanitizedLimit))
+        if library.connected, musicManager.bundleIdentifier == "com.spotify.client",
+           result == MusicControlButton.defaultLayout {
+            result[result.count - 1] = .favorite
+        }
         // If calendar and camera are both visible alongside music, hide the edge slots
         let shouldHideEdges = Defaults[.showCalendar] && Defaults[.showMirror] && webcamManager.cameraAvailable && vm.isCameraExpanded
         if shouldHideEdges && result.count >= 5 {
@@ -307,7 +312,12 @@ struct MusicControlsView: View {
         case .volume:
             VolumeControlView()
         case .favorite:
-            FavoriteControlButton()
+            if musicManager.bundleIdentifier == "com.spotify.client" {
+                SpotifyHeart(title: musicManager.songTitle, artist: musicManager.artistName)
+                    .id([musicManager.songTitle, musicManager.artistName])
+            } else {
+                FavoriteControlButton()
+            }
         case .goBackward:
             HoverButton(icon: "gobackward.15", scale: .medium) {
                 MusicManager.shared.skip(seconds: -15)
@@ -612,6 +622,67 @@ struct CustomSlider: View {
                     }
             )
             .animation(.spring(response: 0.35, dampingFraction: 0.7), value: dragging)
+        }
+    }
+}
+
+private struct SpotifyHeart: View {
+    let title: String
+    let artist: String
+    @ObservedObject private var library = SpotifyLibrary.shared
+    @State private var liked = false
+    @State private var busy = false
+    @State private var failed = false
+
+    private var label: String {
+        if !library.connected { return "Connect Spotify in Media settings" }
+        if failed { return "Could not access Liked Songs. Click to retry saving." }
+        return liked ? "Saved to Liked Songs" : "Save to Liked Songs"
+    }
+
+    var body: some View {
+        HoverButton(icon: failed ? "exclamationmark.circle" : (liked ? "heart.fill" : "heart"),
+                    iconColor: liked ? .red : .white, scale: .medium) {
+            Task { await update(save: true) }
+        }
+        .disabled(!library.connected || busy || liked)
+        .opacity(busy || !library.connected ? 0.4 : 1)
+        .accessibilityLabel(Text(label))
+        .help(label)
+        .task(id: library.connected) {
+            liked = false
+            failed = false
+            if library.connected { await update(save: false) }
+        }
+    }
+
+    @MainActor
+    private func update(save: Bool) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            // Re-read on click so an old notch cannot save a newly skipped track.
+            let script = """
+            tell application "Spotify"
+                if not running then return missing value
+                set playingTrack to current track
+                return {id of playingTrack, name of playingTrack, artist of playingTrack}
+            end tell
+            """
+            guard let track = try await AppleScriptHelper.execute(script),
+                  let uri = track.atIndex(1)?.stringValue,
+                  uri.range(of: "^spotify:track:[A-Za-z0-9]{22}$", options: .regularExpression) != nil,
+                  track.atIndex(2)?.stringValue == title,
+                  track.atIndex(3)?.stringValue == artist else {
+                failed = true
+                return
+            }
+            try Task.checkCancellation()
+            liked = try await library.liked(uri, save: save)
+            failed = false
+        } catch {
+            if !Task.isCancelled { failed = true }
         }
     }
 }

@@ -641,6 +641,8 @@ struct Media: View {
                 Text("Media playback live activity")
             }
             
+            SpotifyLibrarySettings()
+
             Section {
                 MusicSlotConfigurationView()
                 Defaults.Toggle(key: .enableLyrics) {
@@ -1771,4 +1773,35 @@ func warningBadge(_ text: String, _ description: String) -> some View {
 
 #Preview {
     HUD()
+}
+
+private struct SpotifyLibrarySettings: View {
+    @ObservedObject private var library = SpotifyLibrary.shared
+    @AppStorage("spotifyPublicClientID") private var clientID = ""
+
+    var body: some View {
+        Section("Spotify Liked Songs") {
+            if library.connected {
+                LabeledContent("Connected for this session") {
+                    Button("Disconnect") { library.disconnect() }
+                }
+                Text("The default controls show a heart for Spotify. For a custom layout, choose Favorite in a slot.")
+                    .foregroundStyle(.secondary)
+            } else {
+                Link("Create a Spotify Web API app", destination: URL(string: "https://developer.spotify.com/dashboard")!)
+                LabeledContent("Redirect URI") {
+                    Text(SpotifyLibrary.redirect).textSelection(.enabled)
+                }
+                TextField("Client ID", text: $clientID, prompt: Text("Public client ID only"))
+                    .disabled(library.connecting)
+                Button(library.connecting ? "Connecting…" : "Connect Spotify") {
+                    library.connect(clientID.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+                .disabled(library.connecting || clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if let message = library.message {
+                    Text(message).foregroundStyle(.red)
+                }
+            }
+        }
+    }
 }
