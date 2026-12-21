@@ -146,6 +146,7 @@ final class SpotifyLibrary: NSObject, ObservableObject, ASWebAuthenticationPrese
         var form = URLComponents()
         form.queryItems = (fields.merging(["client_id": clientID]) { _, new in new }).map { URLQueryItem(name: $0.key, value: $0.value) }
         var request = URLRequest(url: URL(string: "https://accounts.spotify.com/api/token")!)
+        request.timeoutInterval = 5
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.httpBody = form.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B").data(using: .utf8)
@@ -173,10 +174,12 @@ final class SpotifyLibrary: NSObject, ObservableObject, ASWebAuthenticationPrese
         if !save { url.path += "/contains" }
         url.queryItems = [URLQueryItem(name: "uris", value: uri)]
         var request = URLRequest(url: url.url!, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.timeoutInterval = 5
         request.httpMethod = save ? "PUT" : "GET"
         request.setValue("Bearer " + access, forHTTPHeaderField: "Authorization")
         let (data, response) = try await URLSession.shared.data(for: request)
         guard current == generation else { throw CancellationError() }
+        try Task.checkCancellation()
         try validate(response)
         if save { return true }
         guard let liked = try JSONDecoder().decode([Bool].self, from: data).first else {

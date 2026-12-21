@@ -588,42 +588,75 @@ private struct SpotifySaveButton: View {
     let artist: String
     @ObservedObject private var library = SpotifyLibrary.shared
     @State private var liked = false
-    @State private var busy = false
+    @State private var checking: Task<Void, Never>?
+    @State private var saving = false
     @State private var failure: String?
 
     private var label: String {
         if !library.connected { return "Connect Spotify in Media settings" }
+        if saving { return "Saving to Liked Songs…" }
+        if checking != nil { return "Checking Liked Songs… Click to save now." }
         if let failure { return failure + " Click to check again." }
         return liked ? "Saved to Liked Songs" : "Save to Liked Songs"
     }
 
     var body: some View {
-        HoverButton(icon: failure != nil ? "exclamationmark.circle" : (liked ? "checkmark.circle.fill" : "plus.circle"),
+        HoverButton(icon: failure != nil && checking == nil ? "exclamationmark.circle" : (liked ? "checkmark.circle.fill" : "plus.circle"),
                     iconColor: liked ? Color(red: 0.12, green: 0.84, blue: 0.38) : .white.opacity(0.8),
                     scale: .medium) {
             if library.connected {
-                Task { await update(save: failure == nil) }
+                guard !saving, !liked else { return }
+                if checking == nil, failure != nil {
+                    startCheck()
+                } else {
+                    stopCheck()
+                    saving = true
+                    Task {
+                        await update(save: true)
+                        saving = false
+                    }
+                }
             } else {
                 SettingsNavigation.shared.selectedTab = "Media"
                 SettingsWindowController.shared.showWindow()
             }
         }
-        .disabled(busy || liked)
-        .opacity(busy ? 0.4 : 1)
+        .disabled(saving || liked)
+        .overlay(alignment: .topTrailing) {
+            if saving || checking != nil {
+                ProgressView().controlSize(.mini).scaleEffect(0.65)
+                    .offset(x: 6, y: -4).allowsHitTesting(false)
+            }
+        }
         .accessibilityLabel(Text(label))
         .help(label)
-        .task(id: library.connected) {
+        .onChange(of: library.connected, initial: true) { _, connected in
+            stopCheck()
             liked = false
             failure = nil
-            if library.connected { await update(save: false) }
+            if connected && !saving { startCheck() }
+        }
+        .onDisappear { stopCheck() }
+    }
+
+    @MainActor
+    private func stopCheck() {
+        checking?.cancel()
+        checking = nil
+    }
+
+    @MainActor
+    private func startCheck() {
+        stopCheck()
+        failure = nil
+        checking = Task {
+            await update(save: false)
+            if !Task.isCancelled { checking = nil }
         }
     }
 
     @MainActor
     private func update(save: Bool) async {
-        guard !busy else { return }
-        busy = true
-        defer { busy = false }
         for attempt in 0...2 {
             do {
                 try Task.checkCancellation()
@@ -658,11 +691,13 @@ private struct SpotifySaveButton: View {
     private func currentURI() async throws -> String {
         // Re-read on click so an old notch cannot save a newly skipped track.
         let script = """
+        with timeout of 5 seconds
         tell application "Spotify"
             if not running then return missing value
             set playingTrack to current track
             return {id of playingTrack, name of playingTrack, artist of playingTrack}
         end tell
+        end timeout
         """
         let track: NSAppleEventDescriptor?
         do {
