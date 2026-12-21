@@ -1819,6 +1819,9 @@ private struct SpotifyLibrarySettings: View {
                 LabeledContent("Connected for this session") {
                     Button("Disconnect") { library.disconnect() }
                 }
+                if let message = library.message {
+                    Text(message).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
                 Text("Click the circled plus beside the album artwork to save a song. A green checkmark means it’s already saved.")
                     .foregroundStyle(.secondary)
             } else {

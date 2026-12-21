@@ -109,6 +109,38 @@ final class SpotifyLibrary: NSObject, ObservableObject, ASWebAuthenticationPrese
         let expires_in: Int
     }
 
+    struct Failure: LocalizedError {
+        let errorDescription: String?
+        let retryAfter: Int?
+
+        init(_ message: String, retryAfter: Int? = nil) {
+            errorDescription = message
+            self.retryAfter = retryAfter
+        }
+    }
+
+    private func validate(_ response: URLResponse, refreshing: Bool = false) throws {
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        let status = http.statusCode
+        let operation = refreshing ? "Spotify sign-in" : "Liked Songs"
+        switch status {
+        case 200..<300: return
+        case 400...401 where refreshing || status == 401:
+            disconnect()
+            message = "Spotify session expired (HTTP \(status)). Connect again."
+            throw URLError(.userAuthenticationRequired)
+        case 403:
+            throw Failure("\(operation) denied (HTTP 403). Check Spotify app access and library permissions.")
+        case 429:
+            let delay = max(1, Int(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 30)
+            throw Failure("Spotify rate limit (HTTP 429). Wait \(delay) seconds.", retryAfter: delay)
+        case 408, 500...599:
+            throw Failure("\(operation) temporarily unavailable (HTTP \(status)).", retryAfter: 1)
+        default:
+            throw Failure("\(operation) failed (HTTP \(status)).")
+        }
+    }
+
     private func exchange(_ fields: [String: String]) async throws {
         let current = generation
         var form = URLComponents()
@@ -119,10 +151,7 @@ final class SpotifyLibrary: NSObject, ObservableObject, ASWebAuthenticationPrese
         request.httpBody = form.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B").data(using: .utf8)
         let (data, response) = try await URLSession.shared.data(for: request)
         guard current == generation else { throw CancellationError() }
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            disconnect()
-            throw URLError(.userAuthenticationRequired)
-        }
+        try validate(response, refreshing: true)
         let token = try JSONDecoder().decode(Token.self, from: data)
         access = token.access_token
         refresh = token.refresh_token ?? refresh
@@ -148,9 +177,7 @@ final class SpotifyLibrary: NSObject, ObservableObject, ASWebAuthenticationPrese
         request.setValue("Bearer " + access, forHTTPHeaderField: "Authorization")
         let (data, response) = try await URLSession.shared.data(for: request)
         guard current == generation else { throw CancellationError() }
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if status == 401 { disconnect() }
-        guard (200..<300).contains(status) else { throw URLError(.badServerResponse) }
+        try validate(response)
         if save { return true }
         guard let liked = try JSONDecoder().decode([Bool].self, from: data).first else {
             throw URLError(.cannotParseResponse)

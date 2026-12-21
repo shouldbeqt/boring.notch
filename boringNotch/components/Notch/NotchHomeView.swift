@@ -589,20 +589,20 @@ private struct SpotifySaveButton: View {
     @ObservedObject private var library = SpotifyLibrary.shared
     @State private var liked = false
     @State private var busy = false
-    @State private var failed = false
+    @State private var failure: String?
 
     private var label: String {
         if !library.connected { return "Connect Spotify in Media settings" }
-        if failed { return "Could not access Liked Songs. Click to retry saving." }
+        if let failure { return failure + " Click to check again." }
         return liked ? "Saved to Liked Songs" : "Save to Liked Songs"
     }
 
     var body: some View {
-        HoverButton(icon: failed ? "exclamationmark.circle" : (liked ? "checkmark.circle.fill" : "plus.circle"),
+        HoverButton(icon: failure != nil ? "exclamationmark.circle" : (liked ? "checkmark.circle.fill" : "plus.circle"),
                     iconColor: liked ? Color(red: 0.12, green: 0.84, blue: 0.38) : .white.opacity(0.8),
                     scale: .medium) {
             if library.connected {
-                Task { await update(save: true) }
+                Task { await update(save: failure == nil) }
             } else {
                 SettingsNavigation.shared.selectedTab = "Media"
                 SettingsWindowController.shared.showWindow()
@@ -614,7 +614,7 @@ private struct SpotifySaveButton: View {
         .help(label)
         .task(id: library.connected) {
             liked = false
-            failed = false
+            failure = nil
             if library.connected { await update(save: false) }
         }
     }
@@ -624,28 +624,67 @@ private struct SpotifySaveButton: View {
         guard !busy else { return }
         busy = true
         defer { busy = false }
-        do {
-            // Re-read on click so an old notch cannot save a newly skipped track.
-            let script = """
-            tell application "Spotify"
-                if not running then return missing value
-                set playingTrack to current track
-                return {id of playingTrack, name of playingTrack, artist of playingTrack}
-            end tell
-            """
-            guard let track = try await AppleScriptHelper.execute(script),
-                  let uri = track.atIndex(1)?.stringValue,
-                  uri.range(of: "^spotify:track:[A-Za-z0-9]{22}$", options: .regularExpression) != nil,
-                  track.atIndex(2)?.stringValue == title,
-                  track.atIndex(3)?.stringValue == artist else {
-                failed = true
+        for attempt in 0...2 {
+            do {
+                try Task.checkCancellation()
+                let uri = try await currentURI()
+                try Task.checkCancellation()
+                let result = try await library.liked(uri, save: save)
+                try Task.checkCancellation()
+                liked = result
+                failure = nil
+                library.message = nil
                 return
+            } catch {
+                guard !Task.isCancelled, library.connected else { return }
+                let delay: Int?
+                if let network = error as? URLError,
+                   [.timedOut, .networkConnectionLost, .notConnectedToInternet,
+                    .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed].contains(network.code) {
+                    delay = 1
+                } else {
+                    delay = (error as? SpotifyLibrary.Failure)?.retryAfter
+                }
+                failure = error.localizedDescription
+                library.message = failure
+                guard !save, attempt < 2, let delay, delay <= 60 else { return }
+                do {
+                    try await Task.sleep(for: .seconds(max(delay, attempt == 0 ? 1 : 3)))
+                } catch { return }
             }
-            try Task.checkCancellation()
-            liked = try await library.liked(uri, save: save)
-            failed = false
-        } catch {
-            if !Task.isCancelled { failed = true }
         }
+    }
+
+    private func currentURI() async throws -> String {
+        // Re-read on click so an old notch cannot save a newly skipped track.
+        let script = """
+        tell application "Spotify"
+            if not running then return missing value
+            set playingTrack to current track
+            return {id of playingTrack, name of playingTrack, artist of playingTrack}
+        end tell
+        """
+        let track: NSAppleEventDescriptor?
+        do {
+            track = try await AppleScriptHelper.execute(script)
+        } catch {
+            let info = (error as NSError).userInfo
+            let code = (info[NSAppleScript.errorNumber] as? NSNumber)?.intValue ?? 0
+            if code == -1743 {
+                throw SpotifyLibrary.Failure("Allow BoringNotch to control Spotify in System Settings → Privacy & Security → Automation (−1743).")
+            }
+            throw SpotifyLibrary.Failure("Cannot read Spotify track (AppleScript \(code)).",
+                                         retryAfter: [-600, -1712, -1728].contains(code) ? 1 : nil)
+        }
+        guard let track, let uri = track.atIndex(1)?.stringValue else {
+            throw SpotifyLibrary.Failure("Spotify has no current track.", retryAfter: 1)
+        }
+        guard uri.range(of: "^spotify:track:[A-Za-z0-9]{22}$", options: .regularExpression) != nil else {
+            throw SpotifyLibrary.Failure("This Spotify item has no supported track ID.")
+        }
+        guard track.atIndex(2)?.stringValue == title, track.atIndex(3)?.stringValue == artist else {
+            throw SpotifyLibrary.Failure("Spotify and Now Playing show different tracks.", retryAfter: 1)
+        }
+        return uri
     }
 }
